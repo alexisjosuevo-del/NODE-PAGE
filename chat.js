@@ -15,7 +15,18 @@
   const motionButton = widget.querySelector('[data-chat-motion]');
   const sessionKey = 'node.chat.session.v1';
   const requestTimeoutMs = 35000;
-  const chatEndpoint = 'https://chess-positioning-sure-perform.trycloudflare.com/api/chat';
+  // The approved HTTPS ingress must route this path to the enrolled backend.
+  const answerStatuses = new Set(['OK', 'NEEDS_USER', 'FORBIDDEN', 'NEEDS_APPROVAL']);
+  const failureMessages = Object.freeze({
+    TEMPORARILY_UNAVAILABLE: 'El asistente no está disponible en este momento. Intenta más tarde.',
+    VERIFICATION_FAILED: 'La respuesta no pasó la verificación. No se ejecutó ninguna acción.',
+    SERVER_BUSY: 'El asistente está ocupado. Intenta de nuevo en unos momentos.',
+    SESSION_BUSY: 'Ya hay una solicitud activa en esta conversación. Espera y vuelve a intentar.',
+    REQUEST_IN_PROGRESS: 'Esta solicitud sigue en proceso. Espera antes de enviarla otra vez.',
+    UNSUPPORTED_CAPABILITY: 'Esta distribución no realiza acciones externas ni envía contactos.',
+    NEEDS_APPROVAL: 'La acción requiere autorización y no está habilitada en este sitio.',
+    REQUEST_BODY_TOO_LARGE: 'Tu mensaje es demasiado largo. Redúcelo e intenta de nuevo.'
+  });
   const actions = Object.freeze([
     Object.freeze({ type: 'ASK', id: 'node-capabilities-question', label: '¿Qué puede hacer NODE?', message: '¿Qué puede hacer NODE?' }),
     Object.freeze({ type: 'ASK', id: 'node-process-question', label: '¿Cómo trabajamos?', message: '¿Cómo trabajamos?' }),
@@ -146,15 +157,39 @@
     if (type === 'NAVIGATE_SECTION') navigateToSection(target);
   }
 
+  function validateResponseEnvelope(payload, requestId) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
+        typeof payload.answer !== 'string' || !payload.answer.trim() ||
+        typeof payload.status !== 'string' || !answerStatuses.has(payload.status) ||
+        payload.request_id !== requestId || payload.session_id !== sessionId ||
+        typeof payload.result_type !== 'string' ||
+        typeof payload.requires_human !== 'boolean' || payload.requires_human ||
+        typeof payload.approval_required !== 'boolean' ||
+        (payload.status === 'NEEDS_APPROVAL' ? !payload.approval_required : payload.approval_required) ||
+        (payload.follow_up_question !== null && typeof payload.follow_up_question !== 'string') ||
+        (payload.contact_capture_field !== undefined && payload.contact_capture_field !== null) ||
+        (payload.safe_action_status !== undefined && payload.safe_action_status !== null) ||
+        !Array.isArray(payload.ui_actions) || payload.ui_actions.length > 1) {
+      throw new Error('UNSUPPORTED_RESPONSE');
+    }
+    for (const action of payload.ui_actions) {
+      if (!action || typeof action !== 'object' || Array.isArray(action) ||
+          !['OFFER_SECTION', 'NAVIGATE_SECTION'].includes(action.type) ||
+          typeof action.target !== 'string' || !Object.prototype.hasOwnProperty.call(sections, action.target)) {
+        throw new Error('UNSUPPORTED_RESPONSE');
+      }
+    }
+    return payload;
+  }
+
   function renderResponse(payload) {
-    if (!payload || typeof payload.answer !== 'string' || !payload.answer.trim()) throw new Error('MALFORMED_RESPONSE');
     const bubble = addMessage(payload.answer, 'bot');
     if (typeof payload.follow_up_question === 'string' && payload.follow_up_question.trim() &&
         payload.follow_up_question.trim() !== payload.answer.trim()) addMessage(payload.follow_up_question, 'bot');
-    if (payload.requires_human === true || payload.approval_required === true) {
+    if (payload.approval_required === true) {
       const note = document.createElement('p');
       note.className = 'chat-action-note';
-      note.textContent = payload.approval_required === true ? 'Este paso requiere revisión y autorización.' : 'Puedes continuar con una persona del equipo.';
+      note.textContent = 'Este paso requiere revisión y autorización; no se ejecutó ninguna acción.';
       bubble.appendChild(note);
     }
     if (Array.isArray(payload.ui_actions)) {
@@ -167,6 +202,10 @@
 
   async function ask(message) {
     if (inFlight || !message.trim()) return;
+    if (message.length > 4000) {
+      addMessage('El mensaje debe tener como máximo 4000 caracteres.', 'bot');
+      return;
+    }
     let failed = false;
     const requestId = makeId('request');
     addMessage(message, 'user');
@@ -175,18 +214,32 @@
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), requestTimeoutMs);
     try {
-      const response = await fetch(chatEndpoint, {
+      const response = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
         body: JSON.stringify({ channel: 'WEB', request_id: requestId, session_id: sessionId, message }),
         signal: controller.signal
       });
-      if (!response.ok) throw new Error('HTTP_ERROR');
-      renderResponse(await response.json());
-      expressJoy();
-    } catch (_) {
+      const contentType = (response.headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase();
+      if (contentType !== 'application/json') throw new Error('UNSUPPORTED_CONTENT_TYPE');
+      const payload = await response.json();
+      if (!response.ok) {
+        if (payload && typeof payload.error === 'string' &&
+            Object.prototype.hasOwnProperty.call(failureMessages, payload.error)) {
+          addMessage(failureMessages[payload.error], 'bot');
+          failed = true;
+          return;
+        }
+        throw new Error('HTTP_ERROR');
+      }
+      const accepted = validateResponseEnvelope(payload, requestId);
+      renderResponse(accepted);
+      if (accepted.status === 'OK' || accepted.status === 'NEEDS_USER') expressJoy();
+    } catch (error) {
       failed = true;
-      addMessage('No pude conectar con NODE en este momento. Intenta nuevamente.', 'bot');
+      addMessage(error.name === 'AbortError' ?
+        'La solicitud tardó demasiado. No se confirmó ninguna respuesta.' :
+        'No pude confirmar una respuesta. No se ejecutó ninguna acción.', 'bot');
       setGesture('curious', 900);
     } finally {
       window.clearTimeout(timer);
